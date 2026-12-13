@@ -187,7 +187,9 @@ def run_prep(
         )
         if res.returncode != 0:
             raise ExternalToolError(f"audio-separator failed: {res.stderr.strip()}")
-        cands = sorted(sep_out.glob("*Vocals*"))
+        cands = [p for p in sorted(sep_out.glob("*")) if p.is_file() and "vocal" in p.name.lower()]
+        if not cands:
+            cands = [p for p in sorted(sep_out.glob("*.wav")) if p.is_file()]
         if not cands:
             raise ExternalToolError(f"audio-separator produced no vocals stem in {sep_out}")
         dec = subprocess.run(
@@ -356,15 +358,19 @@ def run_asr(
         aligner = "wav2vec2-aligner" if lang == "en" else "auto"
         cmd = [
             crisp,
+            "--backend", backend,
+            "-m", "auto",
+            "--model-quant", quant,
+            "--auto-download",
             "-f", str(wav16),
-            "-b", backend,
-            "-m", f"auto:{quant}",
             "-l", lang,
+            "--vad",
             "-vm", "firered",
             "-vt", "0.35",
             "-vp", "180",
             "-vsd", "200",
             "-am", aligner,
+            "--force-aligner",
             "-sp",
             "-ml", str(max_len),
             "-t", str(threads),
@@ -372,8 +378,6 @@ def run_asr(
             "-ojf",
             "-osrt",
         ]
-        if lang == "en":
-            cmd.append("--force-aligner")
         if context:
             cmd.extend(["--context", context])
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)

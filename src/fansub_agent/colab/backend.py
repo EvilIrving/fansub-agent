@@ -419,10 +419,10 @@ def run_audio(
                     )
                     sum_raw = ""
                     state_line = ""
+                    if "SUMMARY_JSON:" in poll:
+                        sum_raw = poll.split("SUMMARY_JSON:", 1)[1].strip()
                     for ln in poll.splitlines():
-                        if ln.startswith("SUMMARY_JSON:"):
-                            sum_raw = ln.removeprefix("SUMMARY_JSON:")
-                        elif ln.startswith("STATE "):
+                        if ln.startswith("STATE "):
                             state_line = ln
                     if state_line:
                         _cloud_log(f"{wd.name} | {state_line}")

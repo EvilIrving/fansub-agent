@@ -116,6 +116,16 @@ def run_gpu_diarization(vocals_wav: Path, cfg: dict[str, Any]) -> dict[str, int]
 
     embeddings_count = 0
     onnx_models = sorted(SHERPA_DIR.glob("*.onnx")) if SHERPA_DIR.is_dir() else []
+    if not onnx_models:
+        try:
+            SHERPA_DIR.mkdir(parents=True, exist_ok=True)
+            eres_url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+            eres_dst = SHERPA_DIR / "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+            log(f"Downloading ERes2Net voiceprint model -> {eres_dst.name}")
+            urllib.request.urlretrieve(eres_url, eres_dst)
+            onnx_models = [eres_dst]
+        except Exception as exc:
+            log(f"ERes2Net download skipped: {exc}")
     srt_path = JOB_DIR / "asr_raw.srt"
     if onnx_models and srt_path.is_file():
         try:
@@ -187,9 +197,11 @@ def main() -> None:
             "--output_dir", str(out_dir),
             "--single_stem", "Vocals",
         ])
-        cands = sorted(out_dir.glob("*Vocals*"))
+        cands = [p for p in sorted(out_dir.glob("*")) if p.is_file() and "vocal" in p.name.lower()]
         if not cands:
-            raise FileNotFoundError(f"audio-separator did not produce vocals stem in {out_dir}")
+            cands = [p for p in sorted(out_dir.glob("*.wav")) if p.is_file()]
+        if not cands:
+            raise FileNotFoundError(f"audio-separator did not produce vocals stem in {out_dir} (files={[p.name for p in out_dir.iterdir()]})")
         run(["ffmpeg", "-y", "-v", "error", "-i", str(cands[0]), "-ac", "1", "-ar", "16000", str(vocals_wav)])
         run(["ffmpeg", "-y", "-v", "error", "-i", str(vocals_wav), "-ac", "1", "-ar", "16000", str(JOB_DIR / "vocals_16k.flac")])
         (JOB_DIR / "vocals.done").write_text("OK", encoding="utf-8")
@@ -201,27 +213,46 @@ def main() -> None:
         aligner = "wav2vec2-aligner" if lang == "en" else "auto"
         cmd = [
             str(crisp),
-            "-f", str(asr_in),
-            "-b", str(cfg.get("backend") or "qwen3-1.7b"),
-            "-m", f"auto:{cfg.get('quant') or 'f16'}",
-            "-l", lang,
-            "-vm", "firered",
-            "-vt", "0.35",
-            "-vp", "180",
-            "-vsd", "200",
-            "-am", aligner,
+            "--gpu-backend",
+            "cuda",
+            "--backend",
+            str(cfg.get("backend") or "qwen3-1.7b"),
+            "-m",
+            "auto",
+            "--model-quant",
+            str(cfg.get("quant") or "f16"),
+            "--auto-download",
+            "-f",
+            str(asr_in),
+            "-l",
+            lang,
+            "--vad",
+            "-vm",
+            "firered",
+            "-vt",
+            "0.35",
+            "-vp",
+            "180",
+            "-vsd",
+            "200",
+            "-am",
+            aligner,
+            "--force-aligner",
             "-sp",
-            "-ml", str(int(cfg.get("max_len") or 44)),
-            "-of", str(JOB_DIR / "asr_raw"),
+            "-ml",
+            str(int(cfg.get("max_len") or 44)),
+            "-of",
+            str(JOB_DIR / "asr_raw"),
             "-ojf",
             "-osrt",
         ]
-        if lang == "en":
-            cmd.append("--force-aligner")
+        if int(cfg.get("beam_size") or 0) > 0:
+            cmd.extend(["-bs", str(int(cfg["beam_size"]))])
         if cfg.get("context"):
             cmd.extend(["--context", str(cfg["context"])])
         env = dict(os.environ)
         env["CRISPASR_CACHE_DIR"] = str(CRISPASR_DIR)
+        env["XDG_CACHE_HOME"] = str(LOCAL_CACHE)
         subprocess.run(cmd, check=True, env=env)
         (JOB_DIR / "asr.done").write_text("OK", encoding="utf-8")
 
@@ -233,7 +264,7 @@ def main() -> None:
         "asr_done": (JOB_DIR / "asr.done").is_file(),
         "diarization": diar_summary,
     }
-    (JOB_DIR / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (JOB_DIR / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
     (JOB_DIR / "worker.done").write_text("OK", encoding="utf-8")
     log(f"DONE {summary}")
 
