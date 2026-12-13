@@ -83,6 +83,7 @@ class ColabConfig(BaseModel):
     region: str = "us-central1"
     gpu: str = "H100"
     max_restarts: int = 3
+    hf_token: str = ""
 
 
 class AppConfig(BaseModel):
@@ -213,6 +214,11 @@ def load_config() -> AppConfig:
         cfg.search.base_url = env_search_url
     if env_bucket := os.environ.get("FANSUB_GCS_BUCKET", "").strip():
         cfg.colab.gcs_bucket = env_bucket
+    if env_hf := (
+        os.environ.get("HF_TOKEN", "").strip()
+        or os.environ.get("HUGGINGFACE_TOKEN", "").strip()
+    ):
+        cfg.colab.hf_token = env_hf
 
     # Explicit FANSUB_COLAB_PROJECT always wins; GOOGLE_CLOUD_PROJECT is fallback only
     # so ambient Cloud SDK projects do not hijack the pinned Colab project in config.json.
@@ -239,7 +245,17 @@ def redact_config(cfg: AppConfig) -> AppConfig:
         copy.llm.api_key = "***"
     if copy.search.api_key:
         copy.search.api_key = "***"
+    if copy.colab.hf_token:
+        copy.colab.hf_token = "***"
     return copy
+
+
+def resolve_hf_token(cfg: AppConfig) -> str:
+    return (
+        cfg.colab.hf_token.strip()
+        or os.environ.get("HF_TOKEN", "").strip()
+        or os.environ.get("HUGGINGFACE_TOKEN", "").strip()
+    )
 
 
 def resolve_llm_api_key(cfg: AppConfig) -> str:

@@ -32,6 +32,7 @@ from fansub_agent.config.settings import (
     home_dir,
     normalize_bucket,
     resolve_bin,
+    resolve_hf_token,
     resolve_llm_api_key,
     resolve_search_config,
 )
@@ -229,9 +230,9 @@ for c in BIN_DIR.rglob('crispasr'):
     if c.is_file(): os.chmod(c, 0o755)
 if not shutil.which('audio-separator'):
     if shutil.which('uv'):
-        subprocess.run(['uv', 'pip', 'install', '--system', '-q', 'audio-separator[gpu]', 'sherpa-onnx'], check=True)
+        subprocess.run(['uv', 'pip', 'install', '--system', '-q', 'audio-separator[gpu]', 'sherpa-onnx', 'pyannote.audio'], check=True)
     else:
-        subprocess.run(['pip', 'install', '-q', 'audio-separator[gpu]', 'sherpa-onnx'], check=True)
+        subprocess.run(['pip', 'install', '-q', 'audio-separator[gpu]', 'sherpa-onnx', 'pyannote.audio'], check=True)
 Path('/content/fansub_job/setup.done').write_text('OK')
 print('SETUP_COMPLETE', flush=True)
 '''
@@ -342,7 +343,7 @@ def run_audio(
         "skip_asr": skip_asr,
         "gcs_bucket": gcs_bucket,
         "gcs_prefix": gcs_prefix,
-        "hf_token": os.environ.get("HF_TOKEN", "").strip(),
+        "hf_token": resolve_hf_token(cfg),
     }
     job_cfg_bytes = json.dumps(job_cfg, indent=2).encode("utf-8")
     worker_bytes = (WORKERS_DIR / "audio_worker.py").read_bytes()

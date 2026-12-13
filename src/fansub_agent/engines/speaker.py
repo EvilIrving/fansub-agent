@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw
 
-from fansub_agent.config.settings import home_dir, resolve_bin
+from fansub_agent.config.settings import home_dir, load_config, resolve_bin, resolve_hf_token
 from fansub_agent.domain.io import atomic_write_json, load_glossary
 from fansub_agent.domain.models import (
     ASRCue,
@@ -242,7 +242,7 @@ def run_diarize(
     used_backend = "none"
 
     if backend in ("auto", "pyannote"):
-        hf_token = os.environ.get("HF_TOKEN", "").strip() or os.environ.get("HUGGINGFACE_TOKEN", "").strip()
+        hf_token = resolve_hf_token(load_config())
         try:
             from pyannote.audio import Pipeline  # type: ignore[import-not-found]
         except ImportError:
