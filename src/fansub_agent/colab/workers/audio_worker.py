@@ -102,7 +102,10 @@ def run_gpu_diarization(vocals_wav: Path, cfg: dict[str, Any]) -> dict[str, int]
             import torch  # type: ignore[import-not-found]
             from pyannote.audio import Pipeline  # type: ignore[import-not-found]
 
-            pipe = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1", use_auth_token=hf_token)
+            try:
+                pipe = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1", token=hf_token)
+            except TypeError:
+                pipe = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1", use_auth_token=hf_token)
             if torch.cuda.is_available():
                 pipe.to(torch.device("cuda"))
             diar = pipe(str(vocals_wav))
@@ -142,8 +145,7 @@ def run_gpu_diarization(vocals_wav: Path, cfg: dict[str, Any]) -> dict[str, int]
 
             ts_re = re.compile(r"(\d+):(\d{2}):(\d{2})[,.](\d{3})")
             blocks = re.split(r"\r?\n\r?\n+", srt_path.read_text(encoding="utf-8", errors="replace").strip())
-            emb_map: dict[str, list[float]] = {}
-            cue_id = 0
+            emb_rows: list[dict[str, Any]] = []
             for blk in blocks:
                 lns = [x.strip() for x in blk.splitlines() if x.strip()]
                 if len(lns) < 2 or "-->" not in lns[1]:
@@ -151,7 +153,6 @@ def run_gpu_diarization(vocals_wav: Path, cfg: dict[str, Any]) -> dict[str, int]
                 m = ts_re.findall(lns[1])
                 if len(m) < 2:
                     continue
-                cue_id += 1
                 s_sec = int(m[0][0]) * 3600 + int(m[0][1]) * 60 + int(m[0][2]) + int(m[0][3]) / 1000.0
                 e_sec = int(m[1][0]) * 3600 + int(m[1][1]) * 60 + int(m[1][2]) + int(m[1][3]) / 1000.0
                 mid = 0.5 * (s_sec + e_sec)
@@ -168,10 +169,10 @@ def run_gpu_diarization(vocals_wav: Path, cfg: dict[str, Any]) -> dict[str, int]
                     norm = float(np.linalg.norm(vec))
                     if norm > 1e-12:
                         vec = vec / norm
-                    emb_map[str(cue_id)] = vec.tolist()
-            if emb_map:
-                (JOB_DIR / "voice_embeddings.json").write_text(json.dumps(emb_map), encoding="utf-8")
-                embeddings_count = len(emb_map)
+                    emb_rows.append({"start": round(s_sec, 3), "end": round(e_sec, 3), "vec": vec.tolist()})
+            if emb_rows:
+                (JOB_DIR / "voice_embeddings.json").write_text(json.dumps(emb_rows), encoding="utf-8")
+                embeddings_count = len(emb_rows)
                 log(f"ERes2Net embeddings={embeddings_count}")
         except Exception as exc:
             log(f"ERes2Net skipped: {exc}")

@@ -209,6 +209,7 @@ def translate_p1_shard(
             "text": c["text"],
             "shot_id": c.get("shot_id", 0),
             "locked_speaker": c.get("locked_speaker", ""),
+            "speaker_source": c.get("speaker_source", ""),
             "acoustic_cluster": c.get("acoustic_cluster", ""),
             "voice_top3": c.get("voice_top3", []),
         }
@@ -217,7 +218,11 @@ def translate_p1_shard(
             it["shot_hint"] = shot_vlm[sh]
         payload.append(it)
     prompt = (
-        "Pass 1 fansub translation: repair ASR typos into source_clean, resolve speaker_zh from glossary cast whitelist, translate to natural Chinese zh. Preserve id 1:1.\n"
+        "Pass 1 broadcast-grade fansub translation: repair ASR homophone/word typos into source_clean, resolve speaker_zh strictly from glossary cast whitelist, and translate to natural spoken Chinese zh. Preserve id 1:1.\n"
+        "Speaker rules:\n"
+        "1. Respect cast role hints and conversational logic (e.g. a person addressed as '老师/선생님' NEVER calls themselves '老师'; a host calling themselves '哥哥/오빠' is that host).\n"
+        "2. locked_speaker with speaker_source='source_badge' is authoritative. locked_speaker with speaker_source='cluster_map' is a strong acoustic voiceprint prior (reliable across gender; only override between two similar voices when dialogue semantics/address terms clearly contradict it).\n"
+        "3. Use Context before and Context after so split clauses read smoothly without broken literal fragments; never leave raw Hangul/kana in zh.\n"
         f"Glossary: {json.dumps(glossary, ensure_ascii=False)}\n"
         f"Verified terms: {json.dumps(web_ver, ensure_ascii=False)}\n"
         f"Context before: {json.dumps(ctx_b, ensure_ascii=False)}\n"
@@ -269,7 +274,8 @@ def translate_p2_shard(
             return cached
     replace_dict = dict(glossary.get("post_replace") or {})
     prompt = (
-        "Pass 2 polish: refine zh into concise spoken Chinese (no trailing 。, no speaker echo), enforce glossary and verified terms, preserve id 1:1.\n"
+        "Pass 2 polish: refine zh into concise, natural spoken Chinese (no trailing 。, no speaker echo, no Hangul/kana leaks, fix broken literal fragments using neighboring lines), double-check speaker_zh consistency against cast roles (nobody addresses themselves by their own title like 老师), enforce glossary and verified terms, preserve id 1:1.\n"
+        f"cast: {json.dumps(glossary.get('cast') or [], ensure_ascii=False)}\n"
         f"post_replace: {json.dumps(replace_dict, ensure_ascii=False)}\n"
         f"Verified terms: {json.dumps(web_ver, ensure_ascii=False)}\n"
         f"Draft: {json.dumps(shard, ensure_ascii=False)}\n"

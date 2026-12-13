@@ -133,6 +133,43 @@ def split_cues_by_speaker_turns(
     return result
 
 
+def merge_orphan_cues(
+    cues: list[ASRCue],
+    segments: list[SpeakerSegment],
+    *,
+    max_orphan_sec: float = 1.15,
+    max_orphan_chars: int = 6,
+    max_gap_sec: float = 0.45,
+    max_merged_sec: float = 5.8,
+) -> list[ASRCue]:
+    """Fold tiny orphan trailing fragments (<=1.15s & <=6 chars) into their same-speaker neighbor."""
+    if len(cues) < 2:
+        return cues
+    out: list[ASRCue] = []
+    for cue in cues:
+        dur = cue.end - cue.start
+        text_len = len(cue.text.replace(" ", ""))
+        is_orphan = dur <= max_orphan_sec and text_len <= max_orphan_chars
+        if out and is_orphan:
+            prev = out[-1]
+            gap = cue.start - prev.end
+            same_spk = (
+                not segments
+                or _dominant_cluster(prev.start, prev.end, segments)
+                == _dominant_cluster(cue.start, cue.end, segments)
+            )
+            if gap <= max_gap_sec and same_spk and (cue.end - prev.start) <= max_merged_sec:
+                prev.end = cue.end
+                prev.text = f"{prev.text} {cue.text}".strip()
+                prev.words = [*prev.words, *cue.words]
+                prev.word_count = len(prev.words) or len(prev.text.split())
+                continue
+        out.append(cue.model_copy(deep=True))
+    for idx, c in enumerate(out, start=1):
+        c.id = idx
+    return out
+
+
 def _read_wav_mono_float32(wav_path: Path) -> tuple[np.ndarray, int]:
     with wave.open(str(wav_path), "rb") as wf:
         sr = wf.getframerate()
@@ -384,6 +421,7 @@ def run_fuse(
         seg_raw = json.loads(seg_path.read_text(encoding="utf-8"))
         segments = [SpeakerSegment.model_validate(s) for s in seg_raw]
         asr_cues = split_cues_by_speaker_turns(asr_cues, segments)
+    asr_cues = merge_orphan_cues(asr_cues, segments)
 
     glossary = load_glossary(Path(glossary_path))
     alias_to_zh: dict[str, str] = {}
@@ -485,6 +523,21 @@ def run_fuse(
             cue.locked_speaker = next(iter(shot_locks[cue.shot_id]))
             cue.speaker_source = "shot_propagation"
 
+    # Optional verified cluster_map.json (e.g. {"SPK_00": "秋瓷炫"}) locks every cue in that acoustic cluster.
+    cmap_path = wd / "cluster_map.json"
+    if cmap_path.is_file():
+        try:
+            cmap = json.loads(cmap_path.read_text(encoding="utf-8"))
+            if isinstance(cmap, dict):
+                for cue in cues:
+                    if not cue.locked_speaker and cue.acoustic_cluster in cmap:
+                        mapped = str(cmap[cue.acoustic_cluster] or "").strip()
+                        if mapped:
+                            cue.locked_speaker = mapped
+                            cue.speaker_source = "cluster_map"
+        except (OSError, json.JSONDecodeError):
+            pass
+
     # Propagate unambiguous acoustic cluster anchors (solves off-camera speaker attribution).
     cluster_locks: dict[str, set[str]] = {}
     for cue in cues:
@@ -504,9 +557,26 @@ def run_fuse(
     if emb_path.is_file():
         try:
             raw_emb = json.loads(emb_path.read_text(encoding="utf-8"))
-            if isinstance(raw_emb, dict):
+            if isinstance(raw_emb, list):
+                # Timestamped embeddings [{"start", "end", "vec"}]: immune to cue re-indexing after split/merge.
+                ts_rows = [
+                    (float(r["start"]), float(r["end"]), r["vec"])
+                    for r in raw_emb
+                    if isinstance(r, dict) and isinstance(r.get("vec"), list)
+                ]
+                for cue in cues:
+                    best_vec: list[float] | None = None
+                    best_ov = 0.0
+                    for s_e, e_e, vec in ts_rows:
+                        ov = min(cue.end, e_e) - max(cue.start, s_e)
+                        if ov > best_ov:
+                            best_ov = ov
+                            best_vec = vec
+                    if best_vec is not None:
+                        embeddings[cue.id] = best_vec
+            elif isinstance(raw_emb, dict):
                 embeddings = {int(k): v for k, v in raw_emb.items() if isinstance(v, list)}
-        except (OSError, json.JSONDecodeError, ValueError):
+        except (OSError, json.JSONDecodeError, ValueError, KeyError):
             pass
     if not embeddings and (wd / "vocals_16k.wav").is_file():
         embeddings = extract_local_cue_embeddings(wd / "vocals_16k.wav", cues, shots_by_id)
