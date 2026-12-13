@@ -1,5 +1,7 @@
 # fansub-agent
 
+**English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+
 An end-to-end **Agent workflow + deterministic production pipeline** for broadcast-grade ASS subtitle production (`.ass`).
 
 Unlike a plain Whisper wrapper script, `fansub-agent` ships both layers together:
@@ -56,6 +58,7 @@ When running via `fansub cloud pipeline`, heavy work stays off your local machin
   - Runs 40-concurrency direct HTTP 2-pass translation against any OpenAI-compatible endpoint (`reasoning_effort: "none"`, per-request session headers).
   - Pulls shard checkpoints (`verified_terms.json`, `batches/p[12]_*.json`) back incrementally during polling, wipes `.auth.json`, and releases runtimes automatically on exit.
 - **Final Output & Local Cleanup**
+  - Auto-supplements proofread original-language subtitles (`SourceSubAbove` / `SourceSubTop` on `Layer 6`) only when the source video lacks burned-in captions, and skips them when already present (`--source-sub auto|above|top|none`).
   - Builds and verifies `.ass` files right next to each source video (`100%` speaker tag coverage, `0` same-layer overlaps, `0` untranslated Hangul leaks on Chinese styles, rendered `libass` QC frames).
   - Automatically removes local intermediate workdirs and empty `_sub_work` folders once verification passes (pass `--keep-workdir` to inspect intermediate artifacts).
 
