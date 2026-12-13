@@ -2,110 +2,107 @@
 
 [English](README.md) · **简体中文** · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-面向广播级 `.ass` 字幕生产的 **完整 Agent 工作流 + 确定性执行流水线**。
+面向广播级 `.ass` 字幕生产的 Agent 工作流与零 CGO 静态 Go 命令行工具。
 
-与简单的 Whisper 封装脚本不同，`fansub-agent` 将两层能力打包在同一个仓库中：
+`fansub-agent` 将两层组件打包在同一仓库中。
 
-1. **Agent 工作流（`skills/fansub-ass/SKILL.md`）**：供 Claude Code、Codex、Antigravity、Cursor 等 AI 编程助手加载，自动完成原片抽帧判别、模式选择（`raw` / `cover` / `supplement`）、一手资料术语与人名查证、流水线调度、渲染帧视觉核验与清理收尾。
-2. **确定性执行引擎（`src/fansub_cli/`）**：可移植的 Python 命令行工具（`fansub`），按硬件自动切换本机 NVIDIA CUDA GPU、Google Colab GPU、Apple Silicon Mac 与 CPU 档位，每阶段自带原子检查点与断连恢复。
+1. **Agent 工作流（`skills/fansub-ass/SKILL.md`）**。供 Claude Code、Codex、Antigravity、Cursor 等 AI 编程助手读取，负责抽帧判别片源模式（`raw`、`cover`、`supplement`）、核查一手资料与人物术语、调度命令行、复核渲染帧并清理中间文件。
+2. **零 CGO 静态 Go 单二进制（`cmd/fansub` 与 `internal/`）**。本机运行无需配置 Python 环境，自动探测本机 NVIDIA CUDA、Google Colab、Apple Silicon Mac 与纯 CPU 档位，通过 `go:embed` 内嵌远端 Colab 作业脚本，原生承担联网检索、40 并发翻译、ASS v4.00+ 组装与 `libass` 视觉门禁。
 
 ## 仓库结构
 
 ```text
 fansub-agent/
+├── cmd/
+│   └── fansub/
+│       └── main.go               # 统一命令行入口（`fansub`）
+├── internal/
+│   ├── ass/                      # 纯 Go ASS 解析、组装、重叠压平、校验与 5x7 标签绘制
+│   ├── colab/
+│   │   ├── cloud.go              # 可恢复 GPU 音频与 CPU 翻译编排
+│   │   ├── gcs.go                # GCS 缓存同步接口
+│   │   ├── mcp.go                # Colab MCP JSON-RPC 与代理重试客户端
+│   │   └── workers/              # 内嵌远端 Colab Python 执行脚本
+│   ├── config/                   # 统一配置加载、脱敏与硬件档位解析
+│   ├── domain/                   # 共享强类型结构与确定性文本规范化
+│   ├── llm/                      # OpenAI 兼容接口客户端与 AnySearch HTTP 客户端
+│   ├── media/                    # ffprobe、PTS 音频、CrispASR、分带 OCR 与 4x5 拼图
+│   ├── pipeline/                 # 联网术语查证与双轮分片缓存翻译
+│   └── runner/                   # `doctor` 与一键 `run`
 ├── skills/
 │   └── fansub-ass/
-│       └── SKILL.md              # Agent 工作流与质量门禁规范
-├── src/
-│   └── fansub_cli/
-│       ├── cli.py                # 统一命令行入口（`fansub`）
-│       ├── runner.py             # `doctor` 与一键 `run`
-│       ├── config.py             # 可移植配置与硬件档位探测
-│       ├── config.example.json   # 配置模板
-│       ├── colab_mcp.py          # 官方 Colab MCP 与代理重试客户端
-│       ├── cloud.py              # 可恢复 GPU 音频 + CPU 翻译编排器
-│       ├── cloud_worker.py       # 后台 CUDA RoFormer + CrispASR 执行器
-│       ├── cloud_translate_worker.py # 后台 AnySearch + 高并发翻译执行器
-│       ├── prep.py               # PTS 对齐音频、镜头切点、人声分离、代理视频
-│       ├── asr.py                # 本地 CrispASR 封装与词级切分重排
-│       ├── ocr_bands.py          # 分带 VideoSubFinder 与 OCR
-│       ├── fuse.py               # 讲话人归属融合
-│       ├── research.py           # 专有名词与固定译名联网核验
-│       ├── llm_client.py         # 通用 OpenAI 兼容 HTTP 客户端
-│       ├── translate.py          # 双轮分片缓存翻译
-│       ├── build.py              # 零同层重叠 ASS v4.00+ 组装
-│       ├── verify.py             # 硬校验门禁与 libass 渲染抽检
-│       └── vendor/
-│           └── anysearch_cli.py  # 内置独立联网检索客户端
+│       └── SKILL.md              # Agent 生产规范与质量门禁
 ├── swift/
 │   └── vision_ocr.swift          # 可选 macOS Apple Vision OCR 源码
-├── pyproject.toml
+├── go.mod
+├── go.sum
 ├── LICENSE
 └── README.zh-CN.md
 ```
 
-## 架构设计：双通道云端解耦
+## 双通道云端架构
 
-使用 `fansub cloud pipeline` 时，高负载任务全部卸载至远端执行：
+执行 `fansub cloud pipeline` 时，计算密集型与高并发请求全部卸载至云端运行。
 
-- **GPU 音频通道（`H100` / `A100` / `L4` / `G4` / `T4`）**
-  - 使用 `source_audio.mka` 零转码直出封装（支持 Opus、AAC、Vorbis、FLAC、MP3），免除本地重编码开销。
-  - 通过幂等 4 MB 分块断点上传，并内置代理 TLS 断连重试退避。
-  - 同一台热机将持久 GCS 缓存（`gs://<your-gcs-bucket>/<prefix>/`）预热至 NVMe 后跨集复用，以 `episode_key.txt` 隔离每集状态。
-  - 脱离 SSE 连接后台运行 `vocals_mel_band_roformer.ckpt` 与 CUDA 13 `crispasr`（`qwen3-1.7b-f16`）加 `firered-vad` 与 `wav2vec2-aligner`，写入 `vocals.done` / `asr.done` 原子检查点并支持自动重启恢复。
+- **GPU 音频通道（`H100`、`A100`、`L4`、`G4`、`T4`）**
+  - 使用 `source_audio.mka` 零转码直出封装（支持 Opus、AAC、Vorbis、FLAC、MP3），免除本机重编码开销。
+  - 通过幂等 4 MB 分块断点上传并内置代理 TLS 断连重试退避。
+  - 同一热机将持久 GCS 缓存预热至 NVMe 后跨集复用，并通过 `episode_key.txt` 隔离各集目录。
+  - 脱离 SSE 连接后台执行 `vocals_mel_band_roformer.ckpt` 与 CUDA 13 `crispasr`（`qwen3-1.7b-f16`），写入 `vocals.done` 与 `asr.done` 检查点并支持自动重建恢复。
 - **CPU / API 翻译通道（`VARIANT_CPU`）**
-  - 运行内置 `vendor/anysearch_cli.py` 核验专有名词、梗词与固定译名。
-  - 针对任意 OpenAI 兼容接口发起 40 并发双轮翻译（`reasoning_effort: "none"`，每次请求独立会话头）。
-  - 轮询期间增量回拉分片检查点（`verified_terms.json`、`batches/p[12]_*.json`），退出时自动擦除 `.auth.json` 并释放云端实例。
-- **成品输出与本地清理**
-  - 无原文字幕时自动在 `Layer 6` 补齐经第一轮纠错标点修复的原文字幕（`SourceSubAbove` / `SourceSubTop`），遇到底部名牌或题卡时自动避让至顶部；已有烧录原文字幕时自动解析为 `none` 不重复输出（`--source-sub auto|above|top|none`）。
-  - 在原视频同级目录生成并校验 `.ass`（100% 讲话人标注覆盖、0 同层重叠、中文样式 0 韩语残留及 `libass` 渲染帧抽检）。
-  - 校验通过后默认自动删除本地临时工作目录与空 `_sub_work` 父目录，仅保留成品字幕（显式传入 `--keep-workdir` 可保留中间产物）。
+  - 在云端运行内置 AnySearch 核验与 40 并发双轮翻译（`reasoning_effort: "none"`、每次请求独立会话头），分片缺失 ID 时自动二分递归补救。
+  - 轮询期间增量回拉 `verified_terms.json` 与 `batches/p[12]_*.json` 检查点，退出时自动销毁 `.auth.json` 并释放实例。
+- **输出与自动清理**
+  - 无原文字幕时自动在 `Layer 6` 补齐校对后的原文字幕（`SourceSubAbove` 与 `SourceSubTop`），遇到底部名牌或题卡时自动上移避让；原片已有烧录原文字幕时自动设为 `none` 不重复生成（`--source-sub auto|above|top|none`）。
+  - 在原视频同级目录输出并校验 `.ass`（100% 讲话人标注覆盖、0 同层重叠、中文样式 0 韩语残留与 `libass` 渲染帧抽检）。
+  - 校验通过后默认删除本机临时工作目录与空 `_sub_work` 父目录，仅保留成品字幕；需要保留中间文件时可传 `--keep-workdir`。
 
 ## 快速开始
 
-### 1. 安装与配置
+### 1. 编译与初始化
+
+需要 Go 1.26 及以上版本以及外部音视频命令行工具（`ffmpeg`、`ffprobe`，按需配置 `crispasr`、`videosubfinder`、`vision-ocr`、`ocr`、`seconv`、`gcloud`）。
 
 ```bash
 git clone https://github.com/EvilIrving/fansub-agent.git
 cd fansub-agent
-pip install -e .
+CGO_ENABLED=0 go build -ldflags="-s -w" -o ~/.local/bin/fansub ./cmd/fansub
 fansub config init
 fansub doctor
 ```
 
-编辑 `~/.config/fansub/config.json`（权限 `0600`），填入自己的接口与配置：
+编辑 `~/.config/fansub/config.json`（权限 `0600`），填入自己的接口与配置。
 
 - `llm.base_url`、`llm.api_key`、`llm.model`
 - 可选：`search.api_key`
 - 可选（Colab 云端模式）：`colab.project`、`colab.gcs_bucket`、`colab.gcs_prefix`、`colab.region`
 
-同样支持环境变量覆盖：`FANSUB_PROFILE`、`FANSUB_LLM_BASE_URL`、`FANSUB_LLM_API_KEY`、`FANSUB_LLM_MODEL`、`ANYSEARCH_API_KEY`、`FANSUB_GCS_BUCKET`、`GOOGLE_CLOUD_PROJECT`。
+支持环境变量覆盖：`FANSUB_PROFILE`、`FANSUB_LLM_BASE_URL`、`FANSUB_LLM_API_KEY`、`FANSUB_LLM_MODEL`、`ANYSEARCH_API_KEY`、`FANSUB_GCS_BUCKET`、`FANSUB_COLAB_PROJECT`。
 
-### 2. 可选：编译 macOS Vision OCR 辅助工具
+### 2. 可选：编译 macOS Vision OCR 工具
 
 ```bash
-mkdir -p bin
-swiftc -O swift/vision_ocr.swift -o bin/vision-ocr
+mkdir -p ~/.local/bin
+swiftc -O swift/vision_ocr.swift -o ~/.local/bin/vision-ocr
 ```
 
-### 3. 硬件执行档位
+### 3. 硬件档位
 
-`profile` 默认为 `auto`：
+`profile` 默认值为 `auto`。
 
-- `gpu`：检测到本机 NVIDIA CUDA GPU，直接运行 `vocals_mel_band_roformer.ckpt` + `qwen3-1.7b-f16`。
-- `colab`：已配置 `gcloud` 与 `colab.gcs_bucket` 时，自动卸载至 Google Colab GPU 并带断线恢复。
-- `mac` / `cpu`：本地降级档位（`htdemucs.yaml` + `qwen3-1.7b-q8_0`），复用同一套联网核验与高并发翻译引擎。
+- `gpu` 在检测到本机 NVIDIA CUDA GPU 时启用 `vocals_mel_band_roformer.ckpt` 与 `qwen3-1.7b-f16`。
+- `colab` 在已配置 `gcloud` 与 `colab.gcs_bucket` 时将高负载卸载至 Google Colab。
+- `mac` 与 `cpu` 本地降级采用 `htdemucs.yaml` 与 `qwen3-1.7b-q8_0`，同时共享同一套 Go 联网核验与高并发翻译逻辑。
 
-### 4. 运行命令
+### 4. 运行示例
 
-单视频一键执行：
+单视频一键处理。
 
 ```bash
 fansub run "/path/to/video.mp4" -l en --mode raw
 ```
 
-多集云端批处理（跨集复用热机，校验通过后自动清理本地临时目录）：
+多集云端批处理（跨集复用热机并在校验后清理临时工作目录）。
 
 ```bash
 fansub cloud pipeline \
@@ -115,17 +112,17 @@ fansub cloud pipeline \
   --gpu H100 --lang en --mode raw --workers 40
 ```
 
-查看实例状态或释放残留实例：
+查看活跃云端实例或清理残留实例。
 
 ```bash
 fansub cloud status
 fansub cloud stop --all
 ```
 
-### 5. 作为 Agent 技能接入
+### 5. 接入 Agent 技能
 
-将 `skills/fansub-ass/` 复制或软链到你的 Agent 技能目录（如 `~/.agents/skills/fansub-ass/` 或 `~/.claude/skills/fansub-ass/`），Agent 即可按完整生产标准自动驱动抽帧、词表核验、识别翻译与质量门禁。
+将 `skills/fansub-ass/` 复制或软链到你的 Agent 技能目录（如 `~/.agents/skills/fansub-ass/` 或 `~/.claude/skills/fansub-ass/`）。
 
 ## 许可证
 
-MIT — 见 [LICENSE](LICENSE)。
+MIT，见 [LICENSE](LICENSE)。
