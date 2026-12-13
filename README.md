@@ -1,128 +1,92 @@
 # fansub-agent
 
-**English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+English | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-An Agent workflow and zero-CGO static Go CLI for producing broadcast-grade ASS subtitles (`.ass`).
-
-`fansub-agent` ships both layers in one repository.
-
-1. **Agent workflow (`skills/fansub-ass/SKILL.md`)**. AI coding agents (Claude Code, Codex, Antigravity, Cursor) read this skill to inspect real video frames, choose `raw`, `cover`, or `supplement` mode, verify cast names and proper nouns from primary sources, drive the CLI, inspect rendered frames, and remove intermediate files.
-2. **Single static Go binary (`cmd/fansub` + `internal/`)**. The `fansub` executable runs locally without a Python runtime. It resolves local GPU, Google Colab GPU, Apple Silicon Mac, or CPU execution profiles, embeds remote Colab workers via `go:embed`, handles web research, concurrent translation, ASS v4.00+ assembly, and `libass` visual gating.
-
-## Repository layout
-
-```text
-fansub-agent/
-├── cmd/
-│   └── fansub/
-│       └── main.go               # CLI entrypoint (`fansub`)
-├── internal/
-│   ├── ass/                      # Pure-Go ASS parser, builder, overlap sweep, verifier, 5x7 badge renderer
-│   ├── colab/
-│   │   ├── cloud.go              # Resumable GPU audio + CPU translate orchestrator
-│   │   ├── gcs.go                # GCS JSON API cache sync
-│   │   ├── mcp.go                # Colab MCP JSON-RPC + Runtime Proxy retry client
-│   │   └── workers/              # Embedded remote Colab Python workers
-│   ├── config/                   # Config loader, redaction, hardware and profile resolver
-│   ├── domain/                   # Shared typed schemas and ordered text normalization
-│   ├── llm/                      # OpenAI-compatible HTTP client and AnySearch HTTP client
-│   ├── media/                    # ffprobe, PTS WAV extraction, CrispASR, VideoSubFinder/OCR, contact sheets
-│   ├── pipeline/                 # Web-grounded term research and 2-pass shard-cached translation
-│   └── runner/                   # `doctor` and end-to-end `run`
-├── skills/
-│   └── fansub-ass/
-│       └── SKILL.md              # Agent workflow and quality gates
-├── swift/
-│   └── vision_ocr.swift          # Optional macOS Apple Vision OCR helper source
-├── go.mod
-├── go.sum
-├── LICENSE
-└── README.md
-```
+Broadcast-grade `.ass` fansub production workflow combining an **Agent Skill** (`skills/fansub-ass/SKILL.md`) with a **typed Python 3.12 package** (`fansub`, managed via `uv` and `uv.lock`). It runs locally on NVIDIA CUDA, Apple Silicon Mac, CPU, Docker, or offloads heavy audio separation, speaker diarization, and 40-worker translation to Google Colab.
 
 ## Architecture
 
-When you run `fansub cloud pipeline`, heavy processing runs off your local computer in two decoupled lanes.
+1. **Agent Skill (`skills/fansub-ass/SKILL.md`)**: Guides the agent through frame inspection, terminology research, visual placement craft, and rendered frame QA without embedding business algorithms inside prompts.
+2. **Typed Python Package (`src/fansub_agent/`)**:
+   - `domain/`: Pydantic v2 schemas (`Glossary`, `Meta`, `Shot`, `ASRCue`, `SpeakerSegment`, `DialogueUnifiedCue`, `DialogueFinalCue`, `GraphicsDoc`, `SubCover`, `QCReport`), typed error hierarchy, atomic I/O, and deterministic `post_replace`.
+   - `config/`: Layered settings (`Default < fansub-cloud.json < config.json < env`), hardware probing, and automatic execution profile resolution (`gpu` / `colab` / `mac` / `cpu`).
+   - `engines/`: Pluggable `Protocol` interfaces for PTS-locked `ffmpeg` prep, `crispasr`, multi-band `VideoSubFinder` + `vision-ocr`/`ocr`, first-class **acoustic speaker diarization (`pyannote`) and `ERes2Net` voiceprint ranking (`sherpa-onnx`)**, OpenAI-compatible HTTP LLM, and AnySearch.
+   - `ass/`: Pure-Python ASS v4.00+ model, selective keyframe snapping, centisecond overlap sweeping, `SourceSub` (`auto|above|top|none`) with lower-third card dodging, dynamic `SubCover` masks, and `libass` rendered frame verification.
+   - `pipeline/`: Pass 0 web term verification, 40-worker shard-cached 2-pass translation with recursive binary split recovery, and end-to-end orchestration.
+   - `colab/`: Resumable Colab MCP + Runtime Proxy + GCS cache backend with `H100 -> A100 -> L4 -> G4 -> T4` GPU fallback, multi-episode GPU leak protection, and linted/tested remote worker modules (`audio_worker.py`, `translate_worker.py`).
 
-- **GPU audio lane (`H100`, `A100`, `L4`, `G4`, `T4`)**
-  - Stream-copies compact `source_audio.mka` (`-c:a copy`, supporting Opus, AAC, Vorbis, FLAC, and MP3 without local re-encoding).
-  - Uploads in idempotent 4 MB resumable chunks with proxy TLS retry backoff.
-  - Warms a persistent GCS cache onto NVMe once per warm runtime and isolates episodes with `episode_key.txt`.
-  - Runs `vocals_mel_band_roformer.ckpt` and CUDA 13 `crispasr` (`qwen3-1.7b-f16`) detached from SSE disconnects, with atomic `vocals.done` and `asr.done` checkpoints and automatic runtime recovery.
-- **CPU / API translation lane (`VARIANT_CPU`)**
-  - Runs inline AnySearch HTTP verification and 40-concurrency 2-pass translation (`reasoning_effort: "none"`, per-request session headers) with recursive bisect recovery.
-  - Pulls `verified_terms.json` and `batches/p[12]_*.json` shards back during polling, deletes `.auth.json`, and releases runtimes on exit.
-- **Output and cleanup**
-  - Supplements proofread original-language subtitles (`SourceSubAbove` and `SourceSubTop` on `Layer 6`) only when the source video lacks burned-in captions, and skips them when already present (`--source-sub auto|above|top|none`).
-  - Builds and verifies `.ass` files beside each source video (100% speaker tag coverage, 0 same-layer overlaps, 0 untranslated Hangul leaks on Chinese styles, rendered `libass` QC frames).
-  - Deletes local intermediate workdirs and empty `_sub_work` folders after verification passes, unless you pass `--keep-workdir`.
+```
+python-fansub-agent/
+├── pyproject.toml / uv.lock          # Reproducible uv dependency lock + optional extras
+├── Dockerfile                        # Containerized CPU/CLI runtime with ffmpeg
+├── .github/workflows/ci.yml          # ruff + pyright + pytest CI gate
+├── skills/fansub-ass/SKILL.md        # Agent workflow protocol
+├── swift/vision_ocr.swift            # macOS Neural Engine OCR helper
+├── src/fansub_agent/
+│   ├── domain/                       # Pydantic v2 models, errors, atomic I/O
+│   ├── config/                       # Settings, credentials, hardware/profile resolver
+│   ├── engines/                      # Media, ASR, speaker diarization/voiceprints, OCR, LLM, Search
+│   ├── ass/                          # Pure-Python ASS v4.00+ builder & libass verifier
+│   ├── pipeline/                     # Research, 2-pass concurrent translate, runner
+│   ├── colab/                        # MCP, Runtime Proxy, GCS, remote GPU/CPU workers
+│   └── cli/                          # Unified `fansub` CLI
+└── tests/                            # Unit, contract, diarization, Colab mock & parity tests
+```
 
-## Quick start
+## Quick Start
 
-### 1. Build and initialize
-
-Requires Go 1.26 or later plus external media binaries (`ffmpeg`, `ffprobe`, and optional `crispasr`, `videosubfinder`, `vision-ocr`, `ocr`, `seconv`, `gcloud`).
+Requires Python 3.11–3.13, [`uv`](https://docs.astral.sh/uv/), and `ffmpeg`/`ffprobe` (plus optional external binaries `crispasr`, `videosubfinder`, `vision-ocr`/`ocr`, `seconv`, `gcloud` checked by `fansub doctor`).
 
 ```bash
 git clone https://github.com/EvilIrving/fansub-agent.git
 cd fansub-agent
-CGO_ENABLED=0 go build -ldflags="-s -w" -o ~/.local/bin/fansub ./cmd/fansub
+
+# Install core CLI globally with uv
+uv tool install --editable .
+
+# Optional local AI extras (install only what your machine needs)
+uv sync --extra voiceprint    # Lightweight ONNX ERes2Net voiceprints (sherpa-onnx)
+uv sync --extra audio         # Local vocal separation (audio-separator)
+uv sync --extra diarize       # Acoustic speaker diarization (pyannote-audio)
+uv sync --extra ocr           # Cross-platform RapidOCR fallback
+
+# Initialize ~/.config/fansub/config.json (0600) and inspect environment
 fansub config init
 fansub doctor
 ```
 
-Edit `~/.config/fansub/config.json` (mode `0600`) to set your own endpoints and keys.
+Environment variables override config values: `FANSUB_PROFILE`, `FANSUB_LLM_BASE_URL`, `FANSUB_LLM_API_KEY` (or `OPENCODE_API_KEY`), `FANSUB_LLM_MODEL`, `ANYSEARCH_API_KEY`, `FANSUB_GCS_BUCKET`, `FANSUB_COLAB_PROJECT` (with `GOOGLE_CLOUD_PROJECT` used only as fallback when no project is configured), and `HF_TOKEN` (for `pyannote/speaker-diarization-3.1`).
 
-- `llm.base_url`, `llm.api_key`, `llm.model`
-- Optional: `search.api_key`
-- Optional for Colab mode: `colab.project`, `colab.gcs_bucket`, `colab.gcs_prefix`, `colab.region`
-
-Environment variables override config values: `FANSUB_PROFILE`, `FANSUB_LLM_BASE_URL`, `FANSUB_LLM_API_KEY`, `FANSUB_LLM_MODEL`, `ANYSEARCH_API_KEY`, `FANSUB_GCS_BUCKET`, `FANSUB_COLAB_PROJECT`.
-
-### 2. Optional macOS Vision OCR helper
+## Usage
 
 ```bash
-mkdir -p ~/.local/bin
-swiftc -O swift/vision_ocr.swift -o ~/.local/bin/vision-ocr
-```
+# End-to-end auto-routed run (local GPU / Colab / Mac / CPU)
+fansub run /path/to/video.mp4 -l en --mode raw
 
-### 3. Hardware profiles
+# Step-by-step control (including acoustic speaker diarization + voiceprints)
+fansub prep video.mp4 -w workdir
+fansub asr -w workdir -g glossary.json -l en
+fansub diarize -w workdir --backend auto
+fansub fuse -w workdir -g glossary.json
+fansub translate -w workdir -g glossary.json --workers 40
+fansub build -w workdir -g glossary.json -o video.ass --mode raw --source-sub auto
+fansub verify video.mp4 video.ass -g glossary.json --require-source-sub -o workdir/verify_renders
 
-`profile` defaults to `auto`.
-
-- `gpu` selects a local NVIDIA CUDA GPU (`vocals_mel_band_roformer.ckpt` and `qwen3-1.7b-f16`).
-- `colab` offloads audio and translation to Google Colab when `gcloud` and `colab.gcs_bucket` are configured.
-- `mac` and `cpu` fall back to local `htdemucs.yaml` and `qwen3-1.7b-q8_0` while sharing the same Go web verification and concurrent translation engine.
-
-### 4. Commands
-
-Run end-to-end on one video.
-
-```bash
-fansub run "/path/to/video.mp4" -l en --mode raw
-```
-
-Run a multi-episode Colab batch, reusing one warm GPU across episodes and deleting temporary local workdirs after verified `.ass` output.
-
-```bash
-fansub cloud pipeline \
-  -w "/path/to/_sub_work/ep01" \
-  -w "/path/to/_sub_work/ep02" \
-  -g "/path/to/glossary.json" \
-  --gpu H100 --lang en --mode raw --workers 40
-```
-
-Check active runtimes or delete strays.
-
-```bash
+# Google Colab multi-episode batch offload
 fansub cloud status
+fansub cloud pipeline -w ep1 -w ep2 -g glossary.json --gpu H100 --lang en --workers 40
 fansub cloud stop --all
 ```
 
-### 5. Install the Agent skill
+## Development Gates
 
-Copy or symlink `skills/fansub-ass/` into your agent's skills directory, such as `~/.agents/skills/fansub-ass/` or `~/.claude/skills/fansub-ass/`.
+```bash
+uv sync
+uv run ruff check src tests
+uv run pyright
+uv run pytest -v
+```
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
